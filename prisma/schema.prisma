@@ -1,0 +1,399 @@
+// Hilo Marketplace - Prisma Schema
+// PostgreSQL database hosted on Supabase
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ==================== ENUMS ====================
+
+enum ItemStatus {
+  DRAFT      // Saved but not published
+  AVAILABLE  // Published and available for purchase
+  PENDING    // Someone initiated checkout
+  SOLD       // Successfully sold
+  RESERVED   // Reserved for someone (future feature)
+  ARCHIVED   // Seller removed from listing
+}
+
+enum OrderStatus {
+  PENDING_VERIFICATION // Waiting for payment proof verification
+  PAYMENT_VERIFIED     // Payment confirmed, ready for seller action
+  AWAITING_SHIPMENT    // Seller needs to ship
+  SHIPPED              // Item shipped, in transit
+  DELIVERED            // Carrier marked as delivered
+  COMPLETED            // Buyer confirmed receipt, funds released
+  CANCELLED            // Order cancelled
+  DISPUTED             // Issue raised by buyer or seller
+}
+
+enum Category {
+  TOPS
+  BOTTOMS
+  DRESSES
+  OUTERWEAR
+  SHOES
+  ACCESSORIES
+  BAGS
+  VINTAGE
+  STREETWEAR
+  OTHER
+}
+
+enum Condition {
+  NEW_WITH_TAGS
+  NEW_WITHOUT_TAGS
+  LIKE_NEW
+  GOOD
+  FAIR
+}
+
+enum City {
+  LA_PAZ
+  SANTA_CRUZ
+  COCHABAMBA
+  SUCRE
+  TARIJA
+  ORURO
+  POTOSI
+  BENI
+  PANDO
+}
+
+// ==================== MODELS ====================
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  username      String   @unique
+  displayName   String?
+  avatarUrl     String?
+  bio           String?
+  city          City?
+  phone         String?  // WhatsApp number with country code
+  walletBalance Decimal  @default(0.00) @db.Decimal(10, 2)
+  isVerified    Boolean  @default(false)
+  rating        Decimal? @db.Decimal(2, 1) // 0.0 - 5.0
+  ratingCount   Int      @default(0)
+
+  // Timestamps
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  items         Item[]
+  buyingOrders  Order[]   @relation("Buyer")
+  sellingOrders Order[]   @relation("Seller")
+  addresses     Address[]
+  likes         Like[]
+  reviews       Review[]  @relation("ReviewAuthor")
+  reviewsReceived Review[] @relation("ReviewTarget")
+
+  @@map("users")
+}
+
+model Item {
+  id          String     @id @default(cuid())
+  sellerId    String
+  title       String     @db.VarChar(100)
+  description String?    @db.Text
+  price       Decimal    @db.Decimal(10, 2) // In Bolivianos (Bs.)
+  images      String[]   // URLs from Supabase Storage (max 8)
+  category    Category
+  condition   Condition
+  status      ItemStatus @default(AVAILABLE)
+
+  // Optional metadata
+  brand       String?    @db.VarChar(50)
+  size        String?    @db.VarChar(20)
+  color       String?    @db.VarChar(30)
+  material    String?    @db.VarChar(50)
+
+  // Location (inherited from seller, can be overridden)
+  city        City?
+
+  // Engagement metrics
+  viewCount   Int        @default(0)
+  likeCount   Int        @default(0)
+
+  // Featured/Promoted
+  isFeatured  Boolean    @default(false)
+  featuredAt  DateTime?
+
+  // For abandoned checkout recovery
+  reservedUntil DateTime?
+  reservedBy    String?
+
+  // Timestamps
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  publishedAt DateTime?  // When status changed to AVAILABLE
+
+  // Relations
+  seller      User       @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  order       Order?
+  likes       Like[]
+
+  @@index([sellerId])
+  @@index([category])
+  @@index([status])
+  @@index([city])
+  @@index([createdAt(sort: Desc)])
+  @@index([isFeatured, featuredAt(sort: Desc)])
+  @@index([status, category, city]) // Composite for filtered queries
+  // Note: Add full-text search index in Supabase SQL:
+  // CREATE INDEX items_search_idx ON items USING GIN (to_tsvector('spanish', title || ' ' || COALESCE(description, '') || ' ' || COALESCE(brand, '')));
+  @@map("items")
+}
+
+model Order {
+  id                String      @id @default(cuid())
+  orderNumber       String      @unique @default(cuid()) // Human-readable order number
+  buyerId           String
+  sellerId          String
+  itemId            String      @unique
+
+  // Financials (all in Bolivianos)
+  itemPrice         Decimal     @db.Decimal(10, 2)
+  platformFee       Decimal     @db.Decimal(10, 2) // 10% of itemPrice
+  shippingCost      Decimal     @db.Decimal(10, 2) @default(0)
+  totalAmount       Decimal     @db.Decimal(10, 2)
+
+  // Logistics
+  shippingAddressId String
+  trackingCode      String?
+  trackingUrl       String?
+  carrier           String?     // e.g., "Olva Courier", "Boliviana de Aviacion"
+
+  // Payment verification
+  paymentMethod     String      @default("QR_SIMPLE") // QR_SIMPLE, BANK_TRANSFER
+  paymentProofUrl   String?     // Screenshot of payment
+  paymentReference  String?     // Reference number from bank
+  paymentVerifiedAt DateTime?
+  paymentVerifiedBy String?     // Admin user ID who verified
+
+  // Status tracking
+  status            OrderStatus @default(PENDING_VERIFICATION)
+  shippedAt         DateTime?
+  deliveredAt       DateTime?
+  completedAt       DateTime?
+  cancelledAt       DateTime?
+  cancelReason      String?
+
+  // For abandoned checkout handling
+  expiresAt         DateTime?   // Order expires if payment not submitted
+
+  // Timestamps
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  // Relations
+  buyer             User        @relation("Buyer", fields: [buyerId], references: [id])
+  seller            User        @relation("Seller", fields: [sellerId], references: [id])
+  item              Item        @relation(fields: [itemId], references: [id])
+  shippingAddress   Address     @relation(fields: [shippingAddressId], references: [id])
+
+  @@index([buyerId])
+  @@index([sellerId])
+  @@index([status])
+  @@index([createdAt(sort: Desc)])
+  @@index([expiresAt]) // For cleanup job
+  @@map("orders")
+}
+
+model Address {
+  id               String   @id @default(cuid())
+  userId           String
+  label            String?  @db.VarChar(50) // e.g., "Home", "Office"
+  isDefault        Boolean  @default(false)
+
+  // Contact
+  firstName        String   @db.VarChar(50)
+  lastName         String   @db.VarChar(50)
+  phone            String   @db.VarChar(20) // WhatsApp number
+
+  // Address details (Bolivia-specific)
+  streetAddress    String   @db.VarChar(200)
+  apartment        String?  @db.VarChar(50)  // Apt, suite, etc.
+  city             City
+  neighborhood     String?  @db.VarChar(100) // Zona/Barrio
+  deliveryRef      String?  @db.Text         // "Near the yellow pharmacy, green gate"
+
+  // Timestamps
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  // Relations
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orders           Order[]
+
+  @@index([userId])
+  @@map("addresses")
+}
+
+model Like {
+  id        String   @id @default(cuid())
+  userId    String
+  itemId    String
+  createdAt DateTime @default(now())
+
+  // Relations
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  item      Item     @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, itemId])
+  @@index([itemId])
+  @@map("likes")
+}
+
+model Review {
+  id          String   @id @default(cuid())
+  authorId    String
+  targetId    String   // User being reviewed (seller)
+  orderId     String?  // Optional link to order
+  rating      Int      // 1-5
+  comment     String?  @db.Text
+
+  // Timestamps
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  author      User     @relation("ReviewAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  target      User     @relation("ReviewTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@unique([authorId, orderId])
+  @@index([targetId])
+  @@map("reviews")
+}
+
+// ==================== WALLET/LEDGER ====================
+
+model WalletTransaction {
+  id          String   @id @default(cuid())
+  userId      String
+  orderId     String?
+
+  // Transaction details
+  type        String   // SALE_CREDIT, WITHDRAWAL, REFUND, FEE
+  amount      Decimal  @db.Decimal(10, 2)
+  balanceAfter Decimal @db.Decimal(10, 2)
+  description String?
+
+  // For withdrawals
+  withdrawalMethod String?  // BANK_TRANSFER, QR_SIMPLE
+  withdrawalStatus String?  // PENDING, COMPLETED, FAILED
+  withdrawalRef    String?  // Reference/confirmation
+
+  // Timestamps
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@index([orderId])
+  @@index([createdAt(sort: Desc)])
+  @@map("wallet_transactions")
+}
+
+// ==================== NOTIFICATIONS ====================
+
+enum NotificationType {
+  ORDER_CREATED       // Seller: Someone bought your item
+  PAYMENT_VERIFIED    // Seller: Payment confirmed, ship the item
+  ORDER_SHIPPED       // Buyer: Your order has been shipped
+  ORDER_DELIVERED     // Buyer: Your order was delivered
+  ORDER_COMPLETED     // Seller: Payment released to wallet
+  ORDER_CANCELLED     // Both: Order was cancelled
+  NEW_REVIEW          // Seller: You received a new review
+  ITEM_LIKED          // Seller: Someone liked your item
+  PRICE_DROP          // Buyer: Item you liked dropped in price
+}
+
+model Notification {
+  id          String           @id @default(cuid())
+  userId      String
+  type        NotificationType
+  title       String           @db.VarChar(100)
+  message     String           @db.Text
+  isRead      Boolean          @default(false)
+
+  // Optional references
+  itemId      String?
+  orderId     String?
+  actorId     String?          // User who triggered the notification
+
+  // Timestamps
+  createdAt   DateTime         @default(now())
+  readAt      DateTime?
+
+  @@index([userId])
+  @@index([userId, isRead])
+  @@index([createdAt(sort: Desc)])
+  @@map("notifications")
+}
+
+// ==================== COLLECTIONS (Featured) ====================
+
+model Collection {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  title       String   @db.VarChar(100)
+  description String?  @db.Text
+  imageUrl    String?
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+
+  // Filter criteria for the collection
+  category    Category?
+  city        City?
+  tags        String[] // e.g., ["winter", "vintage", "trending"]
+
+  // Timestamps
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("collections")
+}
+
+// ==================== REPORTS (Moderation) ====================
+
+enum ReportReason {
+  INAPPROPRIATE_CONTENT
+  COUNTERFEIT
+  SCAM
+  WRONG_CATEGORY
+  DUPLICATE
+  OTHER
+}
+
+enum ReportStatus {
+  PENDING
+  REVIEWED
+  ACTION_TAKEN
+  DISMISSED
+}
+
+model Report {
+  id          String       @id @default(cuid())
+  reporterId  String
+  itemId      String?
+  userId      String?      // If reporting a user
+  reason      ReportReason
+  description String?      @db.Text
+  status      ReportStatus @default(PENDING)
+
+  // Admin review
+  reviewedBy  String?
+  reviewedAt  DateTime?
+  resolution  String?      @db.Text
+
+  // Timestamps
+  createdAt   DateTime     @default(now())
+
+  @@index([status])
+  @@index([itemId])
+  @@map("reports")
+}
